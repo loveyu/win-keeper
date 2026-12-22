@@ -32,6 +32,7 @@ static SCOPE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const SYSTEMD_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const WATCHDOG_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const WATCHDOG_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub struct LinuxAdapter {
     systemd: Option<SystemdSupport>,
@@ -51,11 +52,19 @@ struct SystemdScope {
     support: SystemdSupport,
 }
 
+struct GracefulStop {
+    command: String,
+    args: Vec<String>,
+    workdir: Option<String>,
+}
+
 struct ProcessGroup {
     pgid: AtomicI32,
     stop_timeout: Duration,
+    graceful_stop: Option<GracefulStop>,
     scope: Option<SystemdScope>,
     watchdog: Option<Watchdog>,
+    next_watchdog_retry: Option<Instant>,
 }
 
 struct Watchdog {
@@ -82,7 +91,11 @@ impl SystemdSupport {
             ctl: find_executable("systemctl")?,
             enabled: Arc::new(AtomicBool::new(true)),
         };
-        let mut command = Command::new(&support.ctl);
+        support.is_available().then_some(support)
+    }
+
+    fn is_available(&self) -> bool {
+        let mut command = Command::new(&self.ctl);
         command
             .args(["--user", "--no-ask-password", "show-environment"])
             .stdin(Stdio::null())
@@ -90,9 +103,7 @@ impl SystemdSupport {
             .stderr(Stdio::null());
         unblock_shutdown_signals(&mut command);
         command_status_with_timeout(&mut command, SYSTEMD_COMMAND_TIMEOUT)
-            .ok()
-            .filter(|status| status.success())
-            .map(|_| support)
+            .is_ok_and(|status| status.success())
     }
 }
 
@@ -139,11 +150,21 @@ impl PlatformAdapter for LinuxAdapter {
                 Ok(())
             });
         }
+        let graceful_stop = config
+            .graceful_stop_command
+            .as_ref()
+            .map(|command| GracefulStop {
+                command: command.clone(),
+                args: config.graceful_stop_args.clone(),
+                workdir: config.workdir.clone(),
+            });
         Ok(Box::new(ProcessGroup {
             pgid: AtomicI32::new(0),
             stop_timeout,
+            graceful_stop,
             scope,
             watchdog: None,
+            next_watchdog_retry: None,
         }))
     }
 
@@ -159,13 +180,40 @@ impl PlatformAdapter for LinuxAdapter {
             .context("Pss is empty")?
             .parse::<u64>()
             .context("invalid Pss")?;
-        Ok(pss * 1024)
+        Ok(pss.saturating_mul(1024))
     }
 
     fn process_tree(&self, root_pid: u32) -> Result<Vec<ProcessInfo>> {
+        self.collect_process_tree(root_pid, true)
+    }
+
+    fn process_tree_memory_usage(&self, root_pid: u32) -> Result<u64> {
+        self.collect_process_tree(root_pid, false)?
+            .into_iter()
+            .filter_map(|process| process.memory_bytes)
+            .reduce(u64::saturating_add)
+            .context("process tree memory is unavailable")
+    }
+
+    fn open_path(&self, path: &Path) -> Result<()> {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        unblock_shutdown_signals(&mut command);
+        spawn_reaped(&mut command, "xdg-open-reaper").context("failed to launch xdg-open")?;
+        Ok(())
+    }
+}
+
+impl LinuxAdapter {
+    fn collect_process_tree(
+        &self,
+        root_pid: u32,
+        include_cmdline: bool,
+    ) -> Result<Vec<ProcessInfo>> {
         let root_stat = fs::read_to_string(format!("/proc/{root_pid}/stat"))
             .context("failed to read root process stat")?;
         let (_, _, root_pgid) = parse_proc_stat(&root_stat).context("invalid root process stat")?;
+        let owns_process_group = root_pgid == root_pid;
         let root_cgroup = process_cgroup(root_pid).ok().filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -192,42 +240,34 @@ impl PlatformAdapter for LinuxAdapter {
             let Some((comm, parent_pid, pgid)) = parse_proc_stat(&stat) else {
                 continue;
             };
-            if pgid == root_pgid
+            if (owns_process_group && pgid == root_pgid)
                 || root_cgroup.as_ref().is_some_and(|root| {
                     process_cgroup(pid).is_ok_and(|candidate| candidate.starts_with(root))
                 })
             {
                 managed_members.insert(pid);
             }
-            let command = fs::read(entry.path().join("cmdline"))
-                .ok()
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .trim_end_matches('\0')
-                        .replace('\0', " ")
-                })
-                .filter(|command| !command.is_empty())
-                .unwrap_or(comm);
             processes.push(ProcessEntry {
                 pid,
                 parent_pid,
-                name: command,
+                name: comm,
                 memory_bytes: None,
             });
         }
         let mut tree = build_process_tree_with_members(root_pid, processes, managed_members);
         for process in &mut tree {
+            if include_cmdline && let Ok(bytes) = fs::read(format!("/proc/{}/cmdline", process.pid))
+            {
+                let command = String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('\0')
+                    .replace('\0', " ");
+                if !command.is_empty() {
+                    process.name = command;
+                }
+            }
             process.memory_bytes = self.memory_usage(process.pid).ok();
         }
         Ok(tree)
-    }
-
-    fn open_path(&self, path: &Path) -> Result<()> {
-        let mut command = Command::new("xdg-open");
-        command.arg(path);
-        unblock_shutdown_signals(&mut command);
-        spawn_reaped(&mut command, "xdg-open-reaper").context("failed to launch xdg-open")?;
-        Ok(())
     }
 }
 
@@ -348,10 +388,13 @@ impl ProcessGuard for ProcessGroup {
             ) {
                 Ok(cgroup) => scope.cgroup = Some(cgroup),
                 Err(error) => {
-                    scope.support.enabled.store(false, Ordering::Release);
-                    return Err(error).context(
-                        "systemd scope launch failed; subsequent starts will use process groups",
-                    );
+                    if !scope.support.is_available() {
+                        scope.support.enabled.store(false, Ordering::Release);
+                        return Err(error).context(
+                            "systemd scope launch failed; subsequent starts will use process groups",
+                        );
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -360,18 +403,34 @@ impl ProcessGuard for ProcessGroup {
             self.stop_timeout,
             self.scope.as_ref(),
         )?);
+        self.next_watchdog_retry = None;
         Ok(())
     }
 
     fn check_health(&mut self) -> Result<()> {
         let Some(watchdog) = self.watchdog.as_mut() else {
+            if self
+                .next_watchdog_retry
+                .is_some_and(|retry_at| Instant::now() < retry_at)
+            {
+                return Ok(());
+            }
             if self.is_tree_running().unwrap_or(true) {
-                self.watchdog = Some(spawn_watchdog(
+                match spawn_watchdog(
                     self.pgid.load(Ordering::Acquire),
                     self.stop_timeout,
                     self.scope.as_ref(),
-                )?);
-                bail!("process watchdog was unavailable and was recreated");
+                ) {
+                    Ok(watchdog) => {
+                        self.watchdog = Some(watchdog);
+                        self.next_watchdog_retry = None;
+                        bail!("process watchdog was unavailable and was recreated");
+                    }
+                    Err(error) => {
+                        self.next_watchdog_retry = Some(Instant::now() + WATCHDOG_RETRY_COOLDOWN);
+                        return Err(error);
+                    }
+                }
             }
             return Ok(());
         };
@@ -380,22 +439,55 @@ impl ProcessGuard for ProcessGroup {
         };
         self.watchdog = None;
         if self.is_tree_running().unwrap_or(true) {
-            self.watchdog = Some(spawn_watchdog(
+            match spawn_watchdog(
                 self.pgid.load(Ordering::Acquire),
                 self.stop_timeout,
                 self.scope.as_ref(),
-            )?);
-            bail!("process watchdog exited with {status} and was restarted");
+            ) {
+                Ok(watchdog) => {
+                    self.watchdog = Some(watchdog);
+                    self.next_watchdog_retry = None;
+                    bail!("process watchdog exited with {status} and was restarted");
+                }
+                Err(error) => {
+                    self.next_watchdog_retry = Some(Instant::now() + WATCHDOG_RETRY_COOLDOWN);
+                    return Err(error).with_context(|| {
+                        format!("process watchdog exited with {status} and restart failed")
+                    });
+                }
+            }
         }
         bail!("process watchdog exited with {status}")
     }
 
     fn request_graceful_stop(&self) -> Result<bool> {
-        signal_managed_tree(
-            self.pgid.load(Ordering::Acquire),
-            self.scope.as_ref(),
-            Signal::SIGTERM,
-        )?;
+        let pgid = self.pgid.load(Ordering::Acquire);
+        if let Some(stop) = &self.graceful_stop {
+            let mut command = Command::new(&stop.command);
+            command
+                .args(&stop.args)
+                .env("WINKEEPER_PID", pgid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(workdir) = &stop.workdir {
+                command.current_dir(workdir);
+            }
+            unblock_shutdown_signals(&mut command);
+            let mut child = command.spawn().with_context(|| {
+                format!("failed to execute graceful stop command {}", stop.command)
+            })?;
+            let timeout = self.stop_timeout.min(Duration::from_secs(10));
+            let _ = thread::Builder::new()
+                .name("graceful-stop-reaper".into())
+                .spawn(move || {
+                    if wait_for_child_exit(&mut child, timeout).is_none() {
+                        terminate_timed_out_child(child, "graceful-stop-kill-reaper");
+                    }
+                });
+            return Ok(true);
+        }
+        signal_managed_tree(pgid, self.scope.as_ref(), Signal::SIGTERM)?;
         Ok(true)
     }
 
@@ -695,11 +787,27 @@ fn wait_for_scope_cgroup(
         {
             return Ok(cgroup);
         }
+        if is_process_exited_or_zombie(child_pid) {
+            bail!("process exited before systemd scope {unit} became ready");
+        }
         if Instant::now() >= deadline {
             bail!("systemd scope {unit} did not become ready");
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn is_process_exited_or_zombie(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some(close_paren) = stat.rfind(')') else {
+        return false;
+    };
+    matches!(
+        stat[close_paren + 1..].split_whitespace().next(),
+        Some("Z" | "X" | "x")
+    )
 }
 
 fn query_scope_cgroup(support: &SystemdSupport, unit: &str, timeout: Duration) -> Result<PathBuf> {
@@ -838,12 +946,8 @@ pub fn paths(config_override: Option<PathBuf>) -> Result<AppPaths> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")?;
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/state"));
+    let config_home = xdg_directory("XDG_CONFIG_HOME", &home, ".config");
+    let state_home = xdg_directory("XDG_STATE_HOME", &home, ".local/state");
     let config_file = config_override.unwrap_or_else(|| config_home.join("winkeeper/config.toml"));
     let state_directory = state_home.join("winkeeper");
     Ok(AppPaths {
@@ -851,6 +955,14 @@ pub fn paths(config_override: Option<PathBuf>) -> Result<AppPaths> {
         log_directory: state_directory.join("logs"),
         state_directory,
     })
+}
+
+fn xdg_directory(env_name: &str, home: &Path, fallback: &str) -> PathBuf {
+    std::env::var_os(env_name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
 }
 
 pub fn secure_paths(paths: &AppPaths) -> Result<()> {
@@ -868,6 +980,9 @@ pub fn secure_paths(paths: &AppPaths) -> Result<()> {
     {
         fs::create_dir_all(config_directory)?;
         fs::set_permissions(config_directory, fs::Permissions::from_mode(0o700))?;
+        if paths.config_file.is_file() {
+            fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600))?;
+        }
     }
     for entry in fs::read_dir(&paths.log_directory)? {
         let entry = entry?;
@@ -882,9 +997,7 @@ pub fn configure_autostart(enabled: bool, config_file: &Path) -> Result<()> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")?;
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+    let config_home = xdg_directory("XDG_CONFIG_HOME", &home, ".config");
     let directory = config_home.join("autostart");
     let desktop = directory.join("winkeeper.desktop");
     if !enabled {
@@ -893,35 +1006,56 @@ pub fn configure_autostart(enabled: bool, config_file: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    fs::create_dir_all(directory)?;
+    fs::create_dir_all(&directory)?;
     let exe = std::env::current_exe()?;
     let contents = autostart_entry(&exe, config_file);
     let unchanged = fs::read_to_string(&desktop).is_ok_and(|current| current == contents);
     if !unchanged {
-        fs::write(desktop, contents)?;
+        let temporary = directory.join(format!(".winkeeper.desktop.tmp-{}", std::process::id()));
+        fs::write(&temporary, contents)?;
+        if let Err(error) = fs::rename(&temporary, &desktop) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
     }
     Ok(())
 }
 
 fn autostart_entry(exe: &Path, config_file: &Path) -> String {
-    let quote = |path: &Path| format!("\"{}\"", path.to_string_lossy().replace('"', "\\\""));
-    let string = |path: &Path| {
-        path.to_string_lossy()
+    let escape_string = |value: &str| {
+        value
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
             .replace('\t', "\\t")
             .replace('\r', "\\r")
     };
+    let quote_exec = |path: &Path| {
+        // Desktop Entry Spec: Exec 引号内需转义 \ " ` $，字段码 % 需转义为 %%；
+        // 同时 string 值解析会先执行一次反斜杠反转义，因此 Exec 级反斜杠需双重转义。
+        let mut escaped = String::with_capacity(path.as_os_str().len() + 4);
+        escaped.push('"');
+        for ch in path.to_string_lossy().chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\\\\\"),
+                '"' => escaped.push_str("\\\\\""),
+                '`' => escaped.push_str("\\\\`"),
+                '$' => escaped.push_str("\\\\$"),
+                '%' => escaped.push_str("%%"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                other => escaped.push(other),
+            }
+        }
+        escaped.push('"');
+        escaped
+    };
     format!(
         "[Desktop Entry]\nType=Application\nName=WinKeeper\nComment=Cross-platform process supervisor\nTryExec={}\nExec={} --config {} --autostart\nIcon=win-keeper\nStartupWMClass=win-keeper\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n",
-        string(exe),
-        quote(exe),
-        quote(config_file)
+        escape_string(&exe.to_string_lossy()),
+        quote_exec(exe),
+        quote_exec(config_file)
     )
-}
-
-pub fn show_error(title: &str, message: &str) {
-    eprintln!("{title}: {message}");
 }
 
 #[cfg(test)]
@@ -939,6 +1073,26 @@ mod tests {
         assert!(entry.contains(
             "Exec=\"/opt/Win Keeper/win-keeper\" --config \"/home/example/.config/winkeeper/config.toml\" --autostart\n"
         ));
+    }
+
+    #[test]
+    fn autostart_entry_escapes_special_exec_characters() {
+        let entry = autostart_entry(
+            Path::new("/opt/bin/win$keeper"),
+            Path::new("/home/u/100%/my`dir/config.toml"),
+        );
+        assert!(entry.contains("win\\\\$keeper"));
+        assert!(entry.contains("100%%"));
+        assert!(entry.contains("my\\\\`dir"));
+    }
+
+    #[test]
+    fn xdg_directory_ignores_empty_or_relative_values() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            xdg_directory("WINKEEPER_NONEXISTENT_XDG_VAR", home, ".config"),
+            PathBuf::from("/home/tester/.config")
+        );
     }
 
     #[test]

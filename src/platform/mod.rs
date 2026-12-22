@@ -159,7 +159,7 @@ pub fn adapter() -> Arc<dyn PlatformAdapter> {
 #[cfg(target_os = "linux")]
 pub use linux::{
     configure_autostart, paths, prepare_shutdown_signals, run_process_watchdog, secure_paths,
-    show_error, wait_for_shutdown_signal,
+    wait_for_shutdown_signal,
 };
 #[cfg(windows)]
 pub use windows::{configure_autostart, paths, prepare_shutdown_signals, secure_paths, show_error};

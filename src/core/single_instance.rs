@@ -16,13 +16,21 @@ impl SingleInstanceGuard {
     pub fn try_acquire(state_directory: &Path) -> Result<Option<Self>> {
         fs::create_dir_all(state_directory).context("failed to create state directory")?;
         let lock_path = state_directory.join("instance.lock");
-        let mut lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut lock_file = options
             .open(&lock_path)
             .with_context(|| format!("failed to open {}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        }
 
         match lock_file.try_lock() {
             Ok(()) => {}
@@ -46,11 +54,20 @@ impl SingleInstanceGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        fs::write(
-            state_directory.join(ACTIVATION_FILE),
-            format!("{} {nonce}\n", std::process::id()),
-        )
-        .context("failed to request activation from the running WinKeeper instance")
+        let path = state_directory.join(ACTIVATION_FILE);
+        let content = format!("{} {nonce}\n", std::process::id());
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .context("failed to request activation from the running WinKeeper instance")?;
+        file.write_all(content.as_bytes())
+            .context("failed to request activation from the running WinKeeper instance")
     }
 
     pub fn take_activation_request(state_directory: &Path) -> Result<bool> {

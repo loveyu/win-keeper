@@ -1,7 +1,7 @@
 use super::{
     config::AppConfig,
     single_instance::SingleInstanceGuard,
-    supervisor::{MemoryValue, Supervisor, ToolSnapshot, ToolState},
+    supervisor::{Supervisor, ToolSnapshot},
 };
 use crate::platform::{self, AppPaths};
 use anyhow::{Context, Result};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,6 +17,9 @@ use std::{
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 static COMMAND_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -56,7 +60,7 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
     let Some(_helper_guard) = SingleInstanceGuard::try_acquire(&helper_instance_directory)? else {
         return Ok(());
     };
-    let mut config = AppConfig::load_or_create(manifest)
+    let mut config = AppConfig::load(manifest)
         .with_context(|| format!("failed to load elevated manifest {}", manifest.display()))?;
     config.tools.retain(|tool| tool.admin);
     anyhow::ensure!(
@@ -80,6 +84,13 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
         state_directory: state_directory.to_path_buf(),
     };
     let supervisor = Arc::new(Supervisor::new(config, paths, platform::adapter())?);
+    struct HelperShutdownGuard(Arc<Supervisor>);
+    impl Drop for HelperShutdownGuard {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    let _shutdown_guard = HelperShutdownGuard(supervisor.clone());
     let control_directory = elevated_root(state_directory).join("control");
     fs::create_dir_all(&control_directory)?;
     recover_claimed_commands(&control_directory);
@@ -96,14 +107,26 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
         .collect::<HashMap<_, _>>();
     let mut last_snapshots = Vec::new();
     let mut last_publish = Instant::now() - Duration::from_secs(3);
+    let mut last_loop_error: Option<String> = None;
 
     loop {
         let mut acknowledged_changed = false;
-        let mut paths = fs::read_dir(&control_directory)
-            .context("failed to enumerate elevated command queue")?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("command"))
-            .collect::<Vec<_>>();
+        let mut sample_memory_requested = false;
+        let mut paths = match fs::read_dir(&control_directory) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("command"))
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                let message = format!("failed to enumerate elevated command queue: {error}");
+                if last_loop_error.as_deref() != Some(message.as_str()) {
+                    supervisor.log_manager("elevated", &message);
+                    last_loop_error = Some(message);
+                }
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
         paths.sort_by_key(|path| command_file_id(path).unwrap_or(u64::MAX));
         for path in paths {
             let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -140,11 +163,14 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
                 ElevatedCommand::Start => supervisor.start(index),
                 ElevatedCommand::Stop => supervisor.stop(index),
                 ElevatedCommand::Restart => supervisor.restart(index),
-                ElevatedCommand::SampleMemory => supervisor.sample_memory(),
+                ElevatedCommand::SampleMemory => sample_memory_requested = true,
             }
             acknowledged.insert(key.to_owned(), request.id);
             acknowledged_changed = true;
             let _ = fs::remove_file(&claimed);
+        }
+        if sample_memory_requested {
+            supervisor.sample_memory();
         }
 
         let snapshots = supervisor.snapshots();
@@ -152,8 +178,9 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
             || snapshots != last_snapshots
             || last_publish.elapsed() >= Duration::from_secs(2)
         {
+            let mut all_published = true;
             for snapshot in &snapshots {
-                publish_state(
+                if let Err(error) = publish_state(
                     state_directory,
                     snapshot,
                     acknowledged
@@ -161,10 +188,23 @@ pub fn run_helper(manifest: &Path, state_directory: &Path) -> Result<()> {
                         .copied()
                         .unwrap_or(0),
                     helper_started_unix_ms,
-                )?;
+                ) {
+                    all_published = false;
+                    let message = format!(
+                        "failed to publish elevated state for {}: {error:#}",
+                        snapshot.name
+                    );
+                    if last_loop_error.as_deref() != Some(message.as_str()) {
+                        supervisor.log_manager("elevated", &message);
+                        last_loop_error = Some(message);
+                    }
+                }
             }
-            last_snapshots = snapshots;
-            last_publish = Instant::now();
+            if all_published {
+                last_snapshots = snapshots;
+                last_publish = Instant::now();
+                last_loop_error = None;
+            }
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -249,9 +289,50 @@ fn publish_state(
         updated_unix_ms: unix_ms(),
     };
     fs::write(&temporary, toml::to_string(&state)?)?;
-    let _ = fs::remove_file(&target);
-    fs::rename(temporary, target)?;
+    if let Err(error) = replace_file_atomically(&temporary, &target) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(())
+}
+
+fn replace_file_atomically(source: &Path, destination: &Path) -> Result<()> {
+    let source_wide: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut last_error = None;
+    for attempt in 0..5 {
+        let ok = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        let retryable = matches!(
+            error.raw_os_error(),
+            Some(5 | 32 | 33) // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        );
+        last_error = Some(error);
+        if !retryable || attempt == 4 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(last_error
+        .unwrap_or_else(|| std::io::Error::other("MoveFileExW failed"))
+        .into())
 }
 
 fn command_file_id(path: &Path) -> Option<u64> {
@@ -327,21 +408,14 @@ fn unix_ms() -> u64 {
 }
 
 fn next_command_id() -> u64 {
-    unix_ms()
-        .saturating_mul(1_000)
-        .saturating_add(COMMAND_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 1_000)
-}
-
-#[allow(dead_code)]
-fn _state_defaults(name: String) -> ToolSnapshot {
-    ToolSnapshot {
-        name,
-        state: ToolState::Stopped,
-        pid: None,
-        memory: MemoryValue::Idle,
-        restart_count: 0,
-        started_at_unix_ms: None,
-    }
+    let candidate = unix_ms().saturating_mul(1_000);
+    COMMAND_SEQUENCE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            Some(candidate.max(previous.saturating_add(1)))
+        })
+        .map_or(candidate, |previous| {
+            candidate.max(previous.saturating_add(1))
+        })
 }
 
 #[cfg(test)]
@@ -427,5 +501,14 @@ restart_count = 0
 
         assert_eq!(state.acknowledged_command_id, 0);
         assert_eq!(state.helper_started_unix_ms, 0);
+    }
+
+    #[test]
+    fn command_ids_are_strictly_monotonic() {
+        let first = next_command_id();
+        let second = next_command_id();
+        let third = next_command_id();
+        assert!(first < second);
+        assert!(second < third);
     }
 }

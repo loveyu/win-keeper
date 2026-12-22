@@ -32,7 +32,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, OpenThread,
-            PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ResumeThread, THREAD_SUSPEND_RESUME,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+            ResumeThread, THREAD_SUSPEND_RESUME,
         },
     },
     UI::{
@@ -75,7 +76,11 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn memory_usage(&self, pid: u32) -> Result<u64> {
-        let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+        let mut process =
+            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+        if process.is_null() {
+            process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        }
         if process.is_null() {
             return Err(std::io::Error::last_os_error()).context("OpenProcess failed");
         }

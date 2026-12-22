@@ -63,6 +63,10 @@ fn compile_arm64_resources() {
     let resource_script = output_directory.join("win-keeper-arm64.rc");
     let resource_file = output_directory.join("win-keeper-arm64.res");
     let object_file = output_directory.join("win-keeper-arm64.obj");
+    let icon_escaped = icon
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\"\"");
     let script = format!(
         r#"1 ICON "{}"
 1 VERSIONINFO
@@ -90,7 +94,7 @@ BEGIN
   END
 END
 "#,
-        icon.display(),
+        icon_escaped,
         version[0],
         version[1],
         version[2],

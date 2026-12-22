@@ -1,4 +1,4 @@
-import { Button, ScrollView, TextEdit } from "std-widgets.slint";
+import { Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
 export struct ToolRow {
     name: string,
@@ -14,21 +14,32 @@ export struct ToolRow {
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
+    in property <bool> danger: false;
     in property <bool> enabled: true;
     callback clicked;
-    height: 38px;
+    height: 36px;
     border-radius: 8px;
-    background: !enabled ? #172a3b : touch.pressed ? (primary ? #cf722b : #14283a) : primary ? #ed8b3a : touch.has-hover ? #263f56 : #1d3348;
+    background: !enabled ? #152838
+        : touch.pressed ? (primary ? #cf722b : danger ? #5a262c : #14283a)
+        : primary ? #ed8b3a
+        : touch.has-hover ? (danger ? #3e222b : #263f56)
+        : #1d3348;
     border-width: primary ? 0px : 1px;
-    border-color: enabled ? #38556b : #2b4354;
+    border-color: !enabled ? #273e4f
+        : (danger && (touch.has-hover || touch.pressed)) ? #a3464b
+        : #38556b;
     Text {
         text: root.label;
-        color: !root.enabled ? #718c9d : primary ? #102638 : #e6edf2;
+        color: !root.enabled ? #6e8899 : primary ? #102638 : (danger && touch.has-hover) ? #f7d6d8 : #e6edf2;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 }
 
 component RefreshButton inherits Rectangle {
@@ -37,39 +48,47 @@ component RefreshButton inherits Rectangle {
     width: 26px;
     height: 26px;
     border-radius: 7px;
-    background: busy ? #172a3b : touch.pressed ? #cf722b : touch.has-hover ? #263f56 : #1d3348;
+    background: busy ? #152838 : touch.pressed ? #cf722b : touch.has-hover ? #263f56 : #1d3348;
     border-width: 1px;
-    border-color: #38556b;
+    border-color: busy ? #273e4f : #38556b;
     Text {
         text: root.busy ? "..." : "↻";
-        color: root.busy ? #7894a5 : #e6edf2;
+        color: root.busy ? #8da8ba : #e6edf2;
         font-size: root.busy ? 10px : 18px;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    touch := TouchArea { enabled: !root.busy; clicked => { root.clicked(); } }
+    touch := TouchArea {
+        enabled: !root.busy;
+        mouse-cursor: !root.busy ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 }
 
 component InspectButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     callback clicked;
-    width: 44px;
+    width: 48px;
     height: 28px;
     border-radius: 7px;
-    background: !enabled ? #172a3b : touch.pressed ? #cf722b : touch.has-hover ? #31526b : #1d3b52;
+    background: !enabled ? #152838 : touch.pressed ? #cf722b : touch.has-hover ? #31526b : #1d3b52;
     border-width: 1px;
-    border-color: enabled ? #42647b : #2b4354;
+    border-color: enabled ? #42647b : #273e4f;
     Text {
         text: root.label;
-        color: root.enabled ? #dce7ec : #718c9d;
+        color: root.enabled ? #e2ecf1 : #6e8899;
         font-size: 10px;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -84,6 +103,10 @@ export component AppWindow inherits Window {
     min-height: 560px;
     background: #0d2132;
     default-font-family: root.ui-font-family;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
 
     in property <[ToolRow]> tools;
     in-out property <int> selected-index: -1;
@@ -127,40 +150,49 @@ export component AppWindow inherits Window {
         background: #0d2132;
 
         VerticalLayout {
-            padding: 26px;
-            spacing: 18px;
+            padding: 24px;
+            spacing: 16px;
 
             HorizontalLayout {
-                height: 68px;
-                spacing: 16px;
+                height: 66px;
+                spacing: 20px;
                 VerticalLayout {
                     spacing: 2px;
                     HorizontalLayout {
                         height: 18px;
                         spacing: 8px;
                         Text { text: "WINKEEPER"; color: #ed8b3a; font-size: 13px; font-weight: 800; letter-spacing: 2px; vertical-alignment: center; }
-                        Text { text: root.app-version; color: #6f8b9c; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                        Text { text: root.app-version; color: #8da8ba; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                     }
-                    Text { text: root.chinese ? "进程控制台" : "Process Console"; color: #f1f4f5; font-size: 29px; font-weight: 700; }
+                    Text { text: root.chinese ? "进程控制台" : "Process Console"; color: #f1f4f5; font-size: 28px; font-weight: 700; }
                 }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     alignment: center;
-                    Text { text: root.summary; color: #a9bcc8; font-size: 13px; horizontal-alignment: right; }
+                    spacing: 2px;
+                    Text { text: root.summary; color: #c4d5e0; font-size: 13px; horizontal-alignment: right; overflow: elide; }
                     Rectangle {
-                        height: 22px;
+                        height: 24px;
                         background: config-touch.has-hover ? #19374b : transparent;
                         border-radius: 5px;
-                        Text {
-                            text: root.config-path;
-                            color: config-touch.has-hover ? #9fb9c8 : #6f8b9c;
-                            font-size: 11px;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            overflow: elide;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 0px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.config-path;
+                                color: config-touch.has-hover ? #c9dce7 : #92adc0;
+                                font-size: 11px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
                         }
-                        config-touch := TouchArea { clicked => { root.open-config(); } }
+                        config-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-config(); }
+                        }
                     }
                 }
             }
@@ -170,7 +202,7 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
 
                 Rectangle {
-                    width: 56%;
+                    width: 55%;
                     background: #10283a;
                     border-width: 1px;
                     border-color: #29465a;
@@ -181,22 +213,23 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             height: 30px;
                             padding-left: 12px;
-                            padding-right: 10px;
+                            padding-right: 22px;
                             spacing: 10px;
                             Rectangle { width: 5px; background: transparent; }
-                            Text { text: root.chinese ? "工具" : "TOOL"; color: #7894a5; font-size: 11px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
-                            Text { text: root.chinese ? "状态" : "STATUS"; color: #7894a5; font-size: 11px; font-weight: 700; width: 96px; vertical-alignment: center; }
-                            Text { text: root.chinese ? "内存" : "MEMORY"; color: #7894a5; font-size: 11px; font-weight: 700; width: 104px; vertical-alignment: center; }
+                            Text { text: root.chinese ? "工具" : "TOOL"; color: #8da8ba; font-size: 11px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: root.chinese ? "状态" : "STATUS"; color: #8da8ba; font-size: 11px; font-weight: 700; width: 84px; vertical-alignment: center; }
+                            Text { text: root.chinese ? "内存" : "MEMORY"; color: #8da8ba; font-size: 11px; font-weight: 700; width: 92px; vertical-alignment: center; }
                             Rectangle {
-                                width: 48px;
+                                width: 50px;
                                 height: 30px;
                                 background: transparent;
-                                RefreshButton { x: 11px; y: 2px; busy: root.memory-refreshing; clicked => { root.refresh-memory(); } }
+                                RefreshButton { x: 12px; y: 2px; busy: root.memory-refreshing; clicked => { root.refresh-memory(); } }
                             }
                         }
                         ScrollView {
                             vertical-stretch: 1;
                             VerticalLayout {
+                                padding-right: 12px;
                                 spacing: 6px;
                                 for row[i] in root.tools : Rectangle {
                                     height: 54px;
@@ -213,30 +246,40 @@ export component AppWindow inherits Window {
                                             background: transparent;
                                             HorizontalLayout {
                                                 spacing: 10px;
-                                                Rectangle { width: 5px; height: 28px; border-radius: 3px; background: row.accent; }
                                                 VerticalLayout {
+                                                    width: 5px;
                                                     alignment: center;
+                                                    Rectangle { width: 5px; height: 28px; border-radius: 3px; background: row.accent; }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    padding-right: 6px;
+                                                    alignment: center;
+                                                    spacing: 2px;
                                                     Text { text: row.name; color: #edf2f4; font-size: 14px; font-weight: 600; overflow: elide; }
                                                     Text {
                                                         text: row.pid > 0
                                                             ? "PID " + row.pid + (row.restart-count > 0 ? (root.chinese ? "  ·  重启 " : "  ·  Restarts ") + row.restart-count : "")
                                                             : root.chinese ? "无活动进程" : "No active process";
-                                                        color: #718c9d;
+                                                        color: root.selected-index == i ? #b4c9d6 : #92adc0;
                                                         font-size: 10px;
+                                                        overflow: elide;
                                                     }
                                                 }
-                                                Rectangle { horizontal-stretch: 1; background: transparent; }
-                                                Text { text: row.status; color: row.accent; font-size: 12px; font-weight: 700; width: 96px; vertical-alignment: center; }
-                                                Text { text: row.memory; color: #c4d0d7; font-size: 12px; width: 104px; vertical-alignment: center; }
+                                                Text { text: row.status; color: row.accent; font-size: 12px; font-weight: 700; width: 84px; vertical-alignment: center; overflow: elide; }
+                                                Text { text: row.memory; color: #d1dde3; font-size: 12px; width: 92px; vertical-alignment: center; overflow: elide; }
                                             }
-                                            row-touch := TouchArea { clicked => { root.select-tool(i); } }
+                                            row-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.select-tool(i); }
+                                            }
                                         }
                                         Rectangle {
-                                            width: 48px;
+                                            width: 50px;
                                             height: 54px;
                                             background: transparent;
                                             InspectButton {
-                                                x: 2px;
+                                                x: 1px;
                                                 y: 13px;
                                                 label: root.chinese ? "进程树" : "Tree";
                                                 enabled: row.pid > 0;
@@ -263,8 +306,8 @@ export component AppWindow inherits Window {
                         padding: 14px;
                         spacing: 10px;
                         HorizontalLayout {
-                            height: 30px;
-                            spacing: 8px;
+                            height: 28px;
+                            spacing: 10px;
                             Text {
                                 text: root.chinese ? "实时输出" : "LIVE OUTPUT";
                                 color: #ed8b3a;
@@ -274,14 +317,20 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             Text {
+                                horizontal-stretch: 1;
                                 text: root.output-timing;
-                                color: #7894a5;
+                                color: #92adc0;
                                 font-size: 10px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            Text { text: root.selected-index >= 0 ? root.chinese ? "已缓存" : "BUFFERED" : root.chinese ? "空闲" : "IDLE"; color: #6f8b9c; font-size: 10px; }
+                            Text {
+                                text: root.selected-index >= 0 ? (root.chinese ? "已缓存" : "BUFFERED") : (root.chinese ? "空闲" : "IDLE");
+                                color: #8da8ba;
+                                font-size: 10px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                         }
                         TextEdit {
                             vertical-stretch: 1;
@@ -292,83 +341,113 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                         HorizontalLayout {
-                            height: 34px;
+                            height: 36px;
                             spacing: 8px;
-                            ActionButton { label: root.chinese ? "打开日志" : "Open log"; enabled: root.valid-selection; clicked => { root.open-log-file(root.selected-index); } }
-                            ActionButton { label: root.chinese ? "工作目录" : "Work dir"; enabled: root.valid-selection; clicked => { root.open-workdir(root.selected-index); } }
+                            ActionButton { horizontal-stretch: 1; label: root.chinese ? "打开日志" : "Open log"; enabled: root.valid-selection; clicked => { root.open-log-file(root.selected-index); } }
+                            ActionButton { horizontal-stretch: 1; label: root.chinese ? "工作目录" : "Work dir"; enabled: root.valid-selection; clicked => { root.open-workdir(root.selected-index); } }
                         }
                     }
                 }
             }
 
             HorizontalLayout {
-                height: 40px;
+                height: 38px;
                 spacing: 9px;
                 ActionButton { width: 82px; label: root.chinese ? "启动" : "Start"; primary: true; enabled: root.can-start-selected; clicked => { root.start-tool(root.selected-index); } }
                 ActionButton { width: 82px; label: root.chinese ? "停止" : "Stop"; enabled: root.can-stop-selected; clicked => { root.stop-tool(root.selected-index); } }
                 ActionButton { width: 90px; label: root.chinese ? "重启" : "Restart"; enabled: root.can-restart-selected; clicked => { root.restart-tool(root.selected-index); } }
-                Rectangle { width: 1px; height: 28px; background: #365065; }
+                VerticalLayout {
+                    width: 1px;
+                    alignment: center;
+                    Rectangle { width: 1px; height: 24px; background: #365065; }
+                }
                 ActionButton { width: 94px; label: root.chinese ? "全部启动" : "Start all"; enabled: root.can-start-all; clicked => { root.start-all(); } }
                 ActionButton { width: 94px; label: root.chinese ? "全部停止" : "Stop all"; enabled: root.can-stop-all; clicked => { root.stop-all(); } }
                 ActionButton { width: 104px; label: root.chinese ? "全部重启" : "Restart all"; enabled: root.can-restart-all; clicked => { root.restart-all(); } }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 ActionButton { width: 72px; label: root.chinese ? "隐藏" : "Hide"; clicked => { root.hide-requested(); } }
-                ActionButton { width: 66px; label: root.chinese ? "退出" : "Exit"; clicked => { root.exit-requested(); } }
+                ActionButton { width: 66px; label: root.chinese ? "退出" : "Exit"; danger: true; clicked => { root.exit-requested(); } }
             }
         }
     }
 
-    if root.process-tree-visible : Rectangle {
-        background: #06131dcc;
-        backdrop-touch := TouchArea { clicked => { root.process-tree-visible = false; } }
-        dialog := Rectangle {
-            width: root.width < 900px ? root.width - 60px : 820px;
-            height: root.height < 640px ? root.height - 60px : 560px;
-            x: (root.width - dialog.width) / 2;
-            y: (root.height - dialog.height) / 2;
-            background: #10283a;
-            border-width: 1px;
-            border-color: #42647b;
-            border-radius: 14px;
-            panel-touch := TouchArea {}
-            VerticalLayout {
-                padding: 18px;
-                spacing: 12px;
-                HorizontalLayout {
-                    height: 40px;
-                    Text { text: root.process-tree-title; color: #f1f4f5; font-size: 18px; font-weight: 700; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
-                    ActionButton { width: 88px; label: root.chinese ? "关闭" : "Close"; clicked => { root.process-tree-visible = false; } }
-                }
-                if root.process-tree-loading : Rectangle {
-                    vertical-stretch: 1;
-                    background: #0b2030;
-                    border-radius: 10px;
-                    VerticalLayout {
-                        alignment: center;
+    if root.process-tree-visible : FocusScope {
+        width: 100%;
+        height: 100%;
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.process-tree-visible = false;
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #06131dcc;
+            backdrop-touch := TouchArea { clicked => { root.process-tree-visible = false; } }
+            dialog := Rectangle {
+                width: root.width < 900px ? root.width - 60px : 820px;
+                height: root.height < 640px ? root.height - 60px : 560px;
+                x: (root.width - dialog.width) / 2;
+                y: (root.height - dialog.height) / 2;
+                background: #10283a;
+                border-width: 1px;
+                border-color: #42647b;
+                border-radius: 14px;
+                panel-touch := TouchArea {}
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: 38px;
                         spacing: 12px;
                         Text {
-                            text: "…";
-                            color: #ed8b3a;
-                            font-size: 36px;
+                            horizontal-stretch: 1;
+                            text: root.process-tree-title;
+                            color: #f1f4f5;
+                            font-size: 18px;
                             font-weight: 700;
-                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
-                        Text {
-                            text: root.chinese ? "正在读取进程信息…" : "Loading process information…";
-                            color: #a9bcc8;
-                            font-size: 14px;
-                            horizontal-alignment: center;
+                        ActionButton { width: 88px; label: root.chinese ? "关闭" : "Close"; clicked => { root.process-tree-visible = false; } }
+                    }
+                    if root.process-tree-loading : Rectangle {
+                        vertical-stretch: 1;
+                        background: #071622;
+                        border-width: 1px;
+                        border-color: #1f3b4f;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 12px;
+                            Text {
+                                text: "…";
+                                color: #ed8b3a;
+                                font-size: 36px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.chinese ? "正在读取进程信息…" : "Loading process information…";
+                                color: #b4c9d6;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                            }
                         }
                     }
-                }
-                if !root.process-tree-loading : TextEdit {
-                    vertical-stretch: 1;
-                    text: root.process-tree-text;
-                    read-only: true;
-                    font-family: root.code-font-family;
-                    font-size: 12px;
-                    wrap: no-wrap;
+                    if !root.process-tree-loading : TextEdit {
+                        vertical-stretch: 1;
+                        text: root.process-tree-text;
+                        read-only: true;
+                        font-family: root.code-font-family;
+                        font-size: 12px;
+                        wrap: no-wrap;
+                    }
                 }
             }
         }

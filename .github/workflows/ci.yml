@@ -24,6 +24,20 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
 
+  quality-windows:
+    name: Quality (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: quality-windows
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
   build:
     name: Build ${{ matrix.package }}
     runs-on: ${{ matrix.runner }}

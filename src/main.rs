@@ -22,7 +22,9 @@ fn main() {
             format!("WinKeeper startup failed: {error:#}")
         };
         eprintln!("{message}");
+        #[cfg(windows)]
         platform::show_error("WinKeeper", &message);
+        std::process::exit(1);
     }
 }
 
@@ -63,11 +65,9 @@ fn run() -> Result<()> {
 
     let config_override = args.config;
     let paths = platform::paths(config_override)?;
-    platform::secure_paths(&paths)?;
-    let config = AppConfig::load_or_create(&paths.config_file)
-        .with_context(|| format!("failed to load {}", paths.config_file.display()))?;
-
     if args.check_only {
+        let config = AppConfig::load(&paths.config_file)
+            .with_context(|| format!("failed to load {}", paths.config_file.display()))?;
         let chinese = config
             .manager
             .lang
@@ -81,6 +81,10 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+
+    platform::secure_paths(&paths)?;
+    let config = AppConfig::load_or_create(&paths.config_file)
+        .with_context(|| format!("failed to load {}", paths.config_file.display()))?;
 
     let Some(_instance_guard) = SingleInstanceGuard::try_acquire(&paths.state_directory)? else {
         if args.show_window || !args.autostart {

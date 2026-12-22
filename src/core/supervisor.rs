@@ -12,6 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -85,6 +86,8 @@ pub struct Supervisor {
     manager_memory: Arc<Mutex<MemoryValue>>,
     manager_log: Arc<ToolLog>,
     manager_started_at_unix_ms: u64,
+    shutting_down: Arc<AtomicBool>,
+    memory_sampling: Arc<AtomicBool>,
 }
 
 struct ManagedProcess {
@@ -103,8 +106,14 @@ impl Supervisor {
             &paths.log_directory,
             config.tools.iter().map(|tool| tool.name.as_str()),
         )?;
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let memory_sampling = Arc::new(AtomicBool::new(false));
         let manager_memory = Arc::new(Mutex::new(MemoryValue::Idle));
-        schedule_initial_manager_memory_refresh(manager_memory.clone(), platform.clone());
+        schedule_initial_manager_memory_refresh(
+            manager_memory.clone(),
+            platform.clone(),
+            shutting_down.clone(),
+        );
         let manager_started_at_unix_ms = unix_ms();
         let manager_log = Arc::new(ToolLog::new_manager(
             &paths.log_directory,
@@ -162,6 +171,7 @@ impl Supervisor {
                     rx,
                     platform.clone(),
                     Duration::from_millis(config.manager.stop_timeout_ms),
+                    shutting_down.clone(),
                 )
             };
             #[cfg(not(windows))]
@@ -172,6 +182,7 @@ impl Supervisor {
                 rx,
                 platform.clone(),
                 Duration::from_millis(config.manager.stop_timeout_ms),
+                shutting_down.clone(),
             );
             let handle = ToolHandle {
                 config: tool.clone(),
@@ -191,6 +202,8 @@ impl Supervisor {
             manager_memory,
             manager_log,
             manager_started_at_unix_ms,
+            shutting_down,
+            memory_sampling,
         })
     }
 
@@ -213,10 +226,6 @@ impl Supervisor {
 
     pub fn manager_memory(&self) -> MemoryValue {
         *self.manager_memory.lock().unwrap()
-    }
-
-    pub fn manager_started_at_unix_ms(&self) -> u64 {
-        self.manager_started_at_unix_ms
     }
 
     pub fn process_tree(&self, index: usize) -> Result<(String, Vec<ProcessInfo>)> {
@@ -249,26 +258,58 @@ impl Supervisor {
         self.log_tool_request(index, "restart");
         self.send(index, Control::Restart);
     }
+    pub fn tool_started_at_unix_ms(&self, index: usize) -> Option<u64> {
+        if let Some(tool) = self.tools.get(index) {
+            tool.runtime.lock().unwrap().started_at_unix_ms
+        } else if index == self.tools.len() {
+            Some(self.manager_started_at_unix_ms)
+        } else {
+            None
+        }
+    }
+
+    pub fn log_manager(&self, channel: &str, message: &str) {
+        self.manager_log.write(channel, message);
+    }
+
     pub fn start_all(&self) {
         self.manager_log.write("ui", "start all requested");
         for tool in &self.tools {
-            let _ = tool.control.send(Control::Start);
+            let state = tool.runtime.lock().unwrap().state;
+            if matches!(state, ToolState::Stopped | ToolState::Crashed) {
+                let _ = tool.control.send(Control::Start);
+            }
         }
     }
     pub fn stop_all(&self) {
         self.manager_log.write("ui", "stop all requested");
         for tool in &self.tools {
-            let _ = tool.control.send(Control::Stop);
+            let state = tool.runtime.lock().unwrap().state;
+            if matches!(
+                state,
+                ToolState::Starting | ToolState::Running | ToolState::Restarting
+            ) {
+                let _ = tool.control.send(Control::Stop);
+            }
         }
     }
     pub fn restart_all(&self) {
         self.manager_log.write("ui", "restart all requested");
         for tool in &self.tools {
-            let _ = tool.control.send(Control::Restart);
+            let state = tool.runtime.lock().unwrap().state;
+            if matches!(
+                state,
+                ToolState::Starting | ToolState::Running | ToolState::Restarting
+            ) {
+                let _ = tool.control.send(Control::Restart);
+            }
         }
     }
 
     pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.manager_log
             .write("manager", "WinKeeper is shutting down");
         for tool in &self.tools {
@@ -281,17 +322,23 @@ impl Supervisor {
         }
     }
 
-    pub fn log_snapshot(&self, index: usize) -> String {
+    pub fn log_snapshot_if_changed(
+        &self,
+        index: usize,
+        last_revision: Option<u64>,
+        chinese: bool,
+    ) -> Option<(u64, String)> {
         if let Some(tool) = self.tools.get(index) {
             if tool.external_log {
-                tool.log.snapshot_external()
+                tool.log
+                    .snapshot_external_if_changed(last_revision, chinese)
             } else {
-                tool.log.snapshot()
+                tool.log.snapshot_if_changed(last_revision, chinese)
             }
         } else if index == self.tools.len() {
-            self.manager_log.snapshot()
+            self.manager_log.snapshot_if_changed(last_revision, chinese)
         } else {
-            String::new()
+            Some((0, String::new()))
         }
     }
 
@@ -307,16 +354,7 @@ impl Supervisor {
 
     pub fn open_workdir(&self, index: usize) -> Result<()> {
         let path = if let Some(tool) = self.tools.get(index) {
-            tool.config
-                .workdir
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    Path::new(&tool.config.command)
-                        .parent()
-                        .unwrap_or(Path::new("."))
-                        .to_path_buf()
-                })
+            resolve_tool_workdir(&tool.config)
         } else if index == self.tools.len() {
             std::env::current_exe()
                 .context("failed to resolve WinKeeper executable path")?
@@ -334,24 +372,23 @@ impl Supervisor {
     }
 
     pub fn sample_memory(&self) {
+        if self.memory_sampling.swap(true, Ordering::AcqRel) {
+            return;
+        }
         *self.manager_memory.lock().unwrap() = MemoryValue::Pending;
-        let platform = self.platform.clone();
-        let manager_memory = self.manager_memory.clone();
-        thread::spawn(move || {
-            let value = platform
-                .process_tree_memory_usage(std::process::id())
-                .map(MemoryValue::Bytes)
-                .unwrap_or(MemoryValue::Unavailable);
-            *manager_memory.lock().unwrap() = value;
-        });
-
+        let mut targets = Vec::new();
+        #[cfg(windows)]
+        let mut elevated_sample_sent = false;
         for tool in &self.tools {
             #[cfg(windows)]
             if tool.config.admin {
                 let mut runtime = tool.runtime.lock().unwrap();
                 if runtime.state == ToolState::Running {
                     runtime.memory = MemoryValue::Pending;
-                    let _ = tool.control.send(Control::SampleMemory);
+                    if !elevated_sample_sent {
+                        let _ = tool.control.send(Control::SampleMemory);
+                        elevated_sample_sent = true;
+                    }
                 } else {
                     runtime.memory = MemoryValue::Idle;
                 }
@@ -367,19 +404,47 @@ impl Supervisor {
                     None
                 }
             };
-            let Some(pid) = pid else { continue };
-            let runtime = tool.runtime.clone();
-            let platform = self.platform.clone();
-            thread::spawn(move || {
-                let value = platform
-                    .process_tree_memory_usage(pid)
+            if let Some(pid) = pid {
+                targets.push((pid, tool.runtime.clone()));
+            }
+        }
+
+        let platform = self.platform.clone();
+        let manager_memory = self.manager_memory.clone();
+        let memory_sampling = self.memory_sampling.clone();
+        let shutting_down = self.shutting_down.clone();
+        let spawned = thread::Builder::new()
+            .name("memory-sampler".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(memory_sampling);
+                let manager_value = platform
+                    .process_tree_memory_usage(std::process::id())
                     .map(MemoryValue::Bytes)
                     .unwrap_or(MemoryValue::Unavailable);
-                let mut current = runtime.lock().unwrap();
-                if current.pid == Some(pid) {
-                    current.memory = value;
+                *manager_memory.lock().unwrap() = manager_value;
+                for (pid, runtime) in targets {
+                    if shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let value = platform
+                        .process_tree_memory_usage(pid)
+                        .map(MemoryValue::Bytes)
+                        .unwrap_or(MemoryValue::Unavailable);
+                    let mut current = runtime.lock().unwrap();
+                    if current.pid == Some(pid) {
+                        current.memory = value;
+                    }
                 }
             });
+        if spawned.is_err() {
+            self.memory_sampling.store(false, Ordering::Release);
+            *self.manager_memory.lock().unwrap() = MemoryValue::Unavailable;
         }
     }
 
@@ -418,6 +483,22 @@ impl Supervisor {
     }
 }
 
+fn resolve_tool_workdir(config: &ToolConfig) -> PathBuf {
+    config
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|workdir| !workdir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(&config.command)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        })
+}
+
 fn spawn_worker(
     config: ToolConfig,
     runtime: Arc<Mutex<Runtime>>,
@@ -425,10 +506,21 @@ fn spawn_worker(
     receiver: Receiver<Control>,
     platform: Arc<dyn PlatformAdapter>,
     stop_timeout: Duration,
+    shutting_down: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name(format!("supervisor-{}", config.name))
-        .spawn(move || worker_loop(config, runtime, log, receiver, platform, stop_timeout))
+        .spawn(move || {
+            worker_loop(
+                config,
+                runtime,
+                log,
+                receiver,
+                platform,
+                stop_timeout,
+                shutting_down,
+            )
+        })
         .expect("failed to create supervisor thread")
 }
 
@@ -439,6 +531,7 @@ fn worker_loop(
     receiver: Receiver<Control>,
     platform: Arc<dyn PlatformAdapter>,
     stop_timeout: Duration,
+    shutting_down: Arc<AtomicBool>,
 ) {
     let mut process: Option<ManagedProcess> = None;
     let mut desired_running = config.auto_start;
@@ -450,39 +543,109 @@ fn worker_loop(
     let mut restarts = VecDeque::new();
     let mut has_started_once = false;
 
-    loop {
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(Control::Start) => {
-                desired_running = true;
-                next_start = Some(Instant::now());
+    let handle_control = |control: Control,
+                          process: &mut Option<ManagedProcess>,
+                          desired_running: &mut bool,
+                          next_start: &mut Option<Instant>,
+                          restarts: &mut VecDeque<Instant>|
+     -> bool {
+        match control {
+            Control::Start => {
+                *desired_running = true;
                 if process.is_none() {
+                    *next_start = Some(Instant::now());
                     restarts.clear();
                     runtime.lock().unwrap().restart_count = 0;
                 }
+                false
             }
-            Ok(Control::Stop) => {
-                desired_running = false;
-                next_start = None;
-                stop_process(&mut process, &runtime, &log, stop_timeout);
+            Control::Stop => {
+                *desired_running = false;
+                *next_start = None;
+                stop_process(process, &runtime, &log, stop_timeout, ToolState::Stopped);
+                false
             }
-            Ok(Control::Restart) => {
-                desired_running = true;
-                next_start = Some(Instant::now());
+            Control::Restart => {
+                *desired_running = true;
+                *next_start = Some(Instant::now());
                 let mut state = runtime.lock().unwrap();
                 state.state = ToolState::Restarting;
                 if process.is_some() {
                     state.restart_count += 1;
                 }
                 drop(state);
-                stop_process(&mut process, &runtime, &log, stop_timeout);
+                stop_process(process, &runtime, &log, stop_timeout, ToolState::Restarting);
+                false
             }
             #[cfg(windows)]
-            Ok(Control::SampleMemory) => {}
-            Ok(Control::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                stop_process(&mut process, &runtime, &log, stop_timeout);
+            Control::SampleMemory => false,
+            Control::Shutdown => {
+                *desired_running = false;
+                *next_start = None;
+                stop_process(process, &runtime, &log, stop_timeout, ToolState::Stopped);
+                true
+            }
+        }
+    };
+
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(control) => {
+                if handle_control(
+                    control,
+                    &mut process,
+                    &mut desired_running,
+                    &mut next_start,
+                    &mut restarts,
+                ) {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stop_process(
+                    &mut process,
+                    &runtime,
+                    &log,
+                    stop_timeout,
+                    ToolState::Stopped,
+                );
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        // 停机等待期间可能已入队新的 Stop/Shutdown 指令，启动前先排空队列避免误拉进程
+        let mut should_exit = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(control) => {
+                    if handle_control(
+                        control,
+                        &mut process,
+                        &mut desired_running,
+                        &mut next_start,
+                        &mut restarts,
+                    ) {
+                        should_exit = true;
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stop_process(
+                        &mut process,
+                        &runtime,
+                        &log,
+                        stop_timeout,
+                        ToolState::Stopped,
+                    );
+                    should_exit = true;
+                    break;
+                }
+            }
+        }
+        if should_exit {
+            break;
         }
 
         if let Some(active) = process.as_mut() {
@@ -513,6 +676,7 @@ fn worker_loop(
                         if restarts.len() >= config.max_restart_count {
                             state.state = ToolState::Crashed;
                             desired_running = false;
+                            next_start = None;
                             log.write(
                                 "manager",
                                 "automatic restart limit reached; tool marked Crashed",
@@ -525,7 +689,13 @@ fn worker_loop(
                             log.write("manager", "scheduled automatic restart");
                         }
                     } else {
-                        state.state = ToolState::Stopped;
+                        desired_running = false;
+                        next_start = None;
+                        state.state = if status.success() {
+                            ToolState::Stopped
+                        } else {
+                            ToolState::Crashed
+                        };
                     }
                 }
                 Ok(None) => {}
@@ -549,6 +719,7 @@ fn worker_loop(
                         started.child.id(),
                         runtime.clone(),
                         platform.clone(),
+                        shutting_down.clone(),
                         delays,
                     );
                     has_started_once = true;
@@ -667,12 +838,19 @@ fn spawn_elevated_proxy_worker(
                         );
                     }
                     Ok(Control::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        let _ = queue_elevated_command(
-                            &state_directory,
-                            &config.name,
-                            ElevatedCommand::Stop,
-                            &log,
-                        );
+                        let active = desired_running
+                            || matches!(
+                                runtime.lock().unwrap().state,
+                                ToolState::Starting | ToolState::Running | ToolState::Restarting
+                            );
+                        if active {
+                            let _ = queue_elevated_command(
+                                &state_directory,
+                                &config.name,
+                                ElevatedCommand::Stop,
+                                &log,
+                            );
+                        }
                         break;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -788,7 +966,9 @@ fn spawn_elevated_proxy_worker(
                             );
                         }
                         let mut current = runtime.lock().unwrap();
-                        current.state = state.snapshot.state;
+                        if pending_command.is_none() {
+                            current.state = state.snapshot.state;
+                        }
                         current.pid = state.snapshot.pid;
                         current.memory = state.snapshot.memory;
                         current.restart_count = state.snapshot.restart_count;
@@ -876,6 +1056,13 @@ fn start_process(
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to execute {}", config.command))?;
+    // 在 guard.attach 之前接管管道，避免快速退出或 attach 失败时丢失早期报错输出
+    if let Some(stdout) = child.stdout.take() {
+        spawn_reader(stdout, "stdout", &config.name, log.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_reader(stderr, "stderr", &config.name, log.clone());
+    }
     if let Err(error) = guard.attach(&child) {
         let _ = guard.force_stop();
         let _ = child.kill();
@@ -885,12 +1072,6 @@ fn start_process(
         return Err(error);
     }
     let pid = child.id();
-    if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, "stdout", log.clone());
-    }
-    if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, "stderr", log.clone());
-    }
     {
         let mut state = runtime.lock().unwrap();
         state.state = ToolState::Running;
@@ -947,29 +1128,32 @@ fn stop_remaining_process_tree(guard: &dyn ProcessGuard, log: &ToolLog, timeout:
 fn spawn_reader(
     reader: impl std::io::Read + Send + 'static,
     channel: &'static str,
+    tool_name: &str,
     log: Arc<ToolLog>,
 ) {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(reader);
-        loop {
-            match read_capped_line(&mut reader, log.max_line_bytes()) {
-                Ok(None) => break,
-                Ok(Some((bytes, truncated))) => {
-                    let mut text = String::from_utf8_lossy(&bytes)
-                        .trim_end_matches(['\r', '\n'])
-                        .to_owned();
-                    if truncated {
-                        text.push_str(" …[output line truncated]");
+    let _ = thread::Builder::new()
+        .name(format!("{channel}-{tool_name}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(reader);
+            loop {
+                match read_capped_line(&mut reader, log.max_line_bytes()) {
+                    Ok(None) => break,
+                    Ok(Some((bytes, truncated))) => {
+                        let mut text = String::from_utf8_lossy(&bytes)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_owned();
+                        if truncated {
+                            text.push_str(" …[output line truncated]");
+                        }
+                        log.write(channel, &text);
                     }
-                    log.write(channel, &text);
-                }
-                Err(error) => {
-                    log.write("manager", &format!("{channel} read failed: {error}"));
-                    break;
+                    Err(error) => {
+                        log.write("manager", &format!("{channel} read failed: {error}"));
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 fn read_capped_line(
@@ -1012,10 +1196,11 @@ fn stop_process(
     runtime: &Arc<Mutex<Runtime>>,
     log: &Arc<ToolLog>,
     timeout: Duration,
+    final_state: ToolState,
 ) {
     let Some(mut active) = process.take() else {
         let mut state = runtime.lock().unwrap();
-        state.state = ToolState::Stopped;
+        state.state = final_state;
         state.pid = None;
         state.memory = MemoryValue::Idle;
         state.started_at_unix_ms = None;
@@ -1074,7 +1259,7 @@ fn stop_process(
         spawn_child_reaper(child);
     }
     let mut state = runtime.lock().unwrap();
-    state.state = ToolState::Stopped;
+    state.state = final_state;
     state.pid = None;
     state.memory = MemoryValue::Idle;
     state.started_at_unix_ms = None;
@@ -1109,17 +1294,36 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn sleep_unless_shutdown(deadline: Instant, shutting_down: &AtomicBool) -> bool {
+    while Instant::now() < deadline {
+        if shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+    !shutting_down.load(Ordering::Acquire)
+}
+
 fn schedule_initial_manager_memory_refresh(
     manager_memory: Arc<Mutex<MemoryValue>>,
     platform: Arc<dyn PlatformAdapter>,
+    shutting_down: Arc<AtomicBool>,
 ) {
     let _ = thread::Builder::new()
         .name("manager-initial-memory".into())
         .spawn(move || {
             let started = Instant::now();
             for delay in [Duration::from_secs(5), Duration::from_secs(10)] {
-                thread::sleep((started + delay).saturating_duration_since(Instant::now()));
-                *manager_memory.lock().unwrap() = MemoryValue::Pending;
+                if !sleep_unless_shutdown(started + delay, &shutting_down) {
+                    return;
+                }
+                {
+                    let mut current = manager_memory.lock().unwrap();
+                    if *current == MemoryValue::Idle {
+                        *current = MemoryValue::Pending;
+                    }
+                }
                 let value = platform
                     .process_tree_memory_usage(std::process::id())
                     .map(MemoryValue::Bytes)
@@ -1133,6 +1337,7 @@ fn schedule_tool_memory_refresh(
     pid: u32,
     runtime: Arc<Mutex<Runtime>>,
     platform: Arc<dyn PlatformAdapter>,
+    shutting_down: Arc<AtomicBool>,
     delays: Vec<Duration>,
 ) {
     let _ = thread::Builder::new()
@@ -1140,13 +1345,17 @@ fn schedule_tool_memory_refresh(
         .spawn(move || {
             let started = Instant::now();
             for delay in delays {
-                thread::sleep((started + delay).saturating_duration_since(Instant::now()));
+                if !sleep_unless_shutdown(started + delay, &shutting_down) {
+                    return;
+                }
                 {
                     let mut current = runtime.lock().unwrap();
                     if current.pid != Some(pid) {
                         return;
                     }
-                    current.memory = MemoryValue::Pending;
+                    if current.memory == MemoryValue::Idle {
+                        current.memory = MemoryValue::Pending;
+                    }
                 }
                 let value = platform
                     .process_tree_memory_usage(pid)
@@ -1225,11 +1434,207 @@ mod tests {
         });
         let started = Instant::now();
 
-        stop_process(&mut process, &runtime, &log, Duration::from_millis(100));
+        stop_process(
+            &mut process,
+            &runtime,
+            &log,
+            Duration::from_millis(100),
+            ToolState::Stopped,
+        );
 
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(process.is_none());
         assert_eq!(runtime.lock().unwrap().state, ToolState::Stopped);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn resolve_tool_workdir_handles_bare_command_name() {
+        let config = ToolConfig {
+            name: "python".into(),
+            command: "python3".into(),
+            workdir: None,
+            ..ToolConfig::default()
+        };
+        let workdir = resolve_tool_workdir(&config);
+        assert!(!workdir.as_os_str().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    struct DirectAdapter;
+
+    #[cfg(target_os = "linux")]
+    struct DirectGuard(std::sync::atomic::AtomicI32);
+
+    #[cfg(target_os = "linux")]
+    impl ProcessGuard for DirectGuard {
+        fn attach(&mut self, child: &Child) -> Result<()> {
+            self.0.store(child.id() as i32, Ordering::Release);
+            Ok(())
+        }
+
+        fn request_graceful_stop(&self) -> Result<bool> {
+            let pid = self.0.load(Ordering::Acquire);
+            if pid > 0 {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            Ok(true)
+        }
+
+        fn is_tree_running(&self) -> Result<bool> {
+            let pid = self.0.load(Ordering::Acquire);
+            if pid <= 0 {
+                return Ok(false);
+            }
+            Ok(matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Ok(()) | Err(nix::errno::Errno::EPERM)
+            ))
+        }
+
+        fn force_stop(&self) -> Result<()> {
+            let pid = self.0.load(Ordering::Acquire);
+            if pid > 0 {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PlatformAdapter for DirectAdapter {
+        fn prepare_command(
+            &self,
+            _command: &mut Command,
+            _config: &ToolConfig,
+            _stop_timeout: Duration,
+        ) -> Result<Box<dyn ProcessGuard>> {
+            Ok(Box::new(DirectGuard(std::sync::atomic::AtomicI32::new(0))))
+        }
+
+        fn memory_usage(&self, _pid: u32) -> Result<u64> {
+            Ok(1024)
+        }
+
+        fn process_tree(&self, root_pid: u32) -> Result<Vec<ProcessInfo>> {
+            Ok(vec![ProcessInfo {
+                pid: root_pid,
+                parent_pid: 1,
+                depth: 0,
+                name: "test".into(),
+                memory_bytes: Some(1024),
+            }])
+        }
+
+        fn open_path(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_restart_disabled_does_not_restart_after_start_while_running() {
+        let directory = std::env::temp_dir().join(format!(
+            "winkeeper-no-autorestart-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let paths = AppPaths {
+            config_file: directory.join("config.toml"),
+            log_directory: directory.join("logs"),
+            state_directory: directory.join("state"),
+        };
+        let config = AppConfig {
+            manager: Default::default(),
+            tools: vec![ToolConfig {
+                name: "oneshot".into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 0.3".into()],
+                auto_start: true,
+                auto_restart: false,
+                ..ToolConfig::default()
+            }],
+        };
+        let supervisor = Supervisor::new(config, paths, Arc::new(DirectAdapter)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.snapshots()[0].state != ToolState::Running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Running);
+
+        // 模拟运行期再次触发 Start，验证进程退出后不会违背 auto_restart=false 自动重启
+        supervisor.start(0);
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.snapshots()[0].state != ToolState::Stopped
+            && Instant::now() < exit_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Stopped);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Stopped);
+        assert_eq!(supervisor.snapshots()[0].restart_count, 0);
+
+        supervisor.shutdown();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_followed_by_stop_does_not_relaunch_process() {
+        let directory = std::env::temp_dir().join(format!(
+            "winkeeper-restart-stop-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let paths = AppPaths {
+            config_file: directory.join("config.toml"),
+            log_directory: directory.join("logs"),
+            state_directory: directory.join("state"),
+        };
+        let config = AppConfig {
+            manager: Default::default(),
+            tools: vec![ToolConfig {
+                name: "sleeper".into(),
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "trap 'sleep 0.3; exit 0' TERM; sleep 30 & wait".into(),
+                ],
+                auto_start: true,
+                auto_restart: false,
+                ..ToolConfig::default()
+            }],
+        };
+        let supervisor = Supervisor::new(config, paths, Arc::new(DirectAdapter)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.snapshots()[0].state != ToolState::Running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Running);
+
+        supervisor.restart(0);
+        thread::sleep(Duration::from_millis(30));
+        supervisor.stop(0);
+
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.snapshots()[0].state != ToolState::Stopped
+            && Instant::now() < stop_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Stopped);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(supervisor.snapshots()[0].state, ToolState::Stopped);
+        assert!(supervisor.snapshots()[0].pid.is_none());
+
+        supervisor.shutdown();
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

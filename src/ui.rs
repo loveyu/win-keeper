@@ -2,6 +2,8 @@ use crate::core::supervisor::{MemoryValue, Supervisor, ToolSnapshot, ToolState};
 use anyhow::Result;
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -23,7 +25,8 @@ struct LogRefreshCache {
     initialized: bool,
     selected_index: Option<i32>,
     selected_started_at: Option<u64>,
-    log_text: String,
+    selected_uptime_minutes: Option<u64>,
+    log_revision: Option<u64>,
 }
 
 pub fn run(supervisor: Arc<Supervisor>, show_window: bool) -> Result<()> {
@@ -49,12 +52,15 @@ pub fn run(supervisor: Arc<Supervisor>, show_window: bool) -> Result<()> {
     window.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     window.set_config_path(supervisor.config_path().display().to_string().into());
 
-    wire_window(&window, supervisor.clone());
+    let log_cache = Rc::new(RefCell::new(LogRefreshCache::default()));
+    wire_window(&window, supervisor.clone(), log_cache.clone());
     wire_tray(&tray, &window, supervisor.clone());
     let mut state_cache = StateRefreshCache::default();
     refresh_state(&window, &supervisor, chinese, &mut state_cache);
-    let mut log_cache = LogRefreshCache::default();
-    refresh_log(&window, &supervisor, chinese, &mut log_cache);
+    if window.get_selected_index() < 0 {
+        window.set_selected_index(0);
+    }
+    refresh_log(&window, &supervisor, chinese, &mut log_cache.borrow_mut());
 
     let weak_window = window.as_weak();
     let state_supervisor = supervisor.clone();
@@ -67,13 +73,19 @@ pub fn run(supervisor: Arc<Supervisor>, show_window: bool) -> Result<()> {
 
     let weak_window = window.as_weak();
     let log_supervisor = supervisor.clone();
+    let timer_log_cache = log_cache.clone();
     let log_timer = Timer::default();
     log_timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
         if let Some(window) = weak_window.upgrade()
             && window.window().is_visible()
             && !window.window().is_minimized()
         {
-            refresh_log(&window, &log_supervisor, chinese, &mut log_cache);
+            refresh_log(
+                &window,
+                &log_supervisor,
+                chinese,
+                &mut timer_log_cache.borrow_mut(),
+            );
         }
     });
 
@@ -109,15 +121,20 @@ pub fn run(supervisor: Arc<Supervisor>, show_window: bool) -> Result<()> {
     drop(activation_timer);
     drop(log_timer);
     drop(state_timer);
-    // Tear down the Linux StatusNotifierItem before stopping managed processes. Session shutdown
-    // may remove D-Bus while process cleanup is still running, and the tray must not outlive it.
+    // Tear down the Linux StatusNotifierItem and hide the window before stopping managed
+    // processes so session shutdown cannot race D-Bus and the window never appears frozen.
+    let _ = window.hide();
     drop(tray);
-    supervisor.shutdown();
     drop(window);
+    supervisor.shutdown();
     result.map_err(Into::into)
 }
 
-fn wire_window(window: &AppWindow, supervisor: Arc<Supervisor>) {
+fn wire_window(
+    window: &AppWindow,
+    supervisor: Arc<Supervisor>,
+    log_cache: Rc<RefCell<LogRefreshCache>>,
+) {
     window
         .window()
         .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
@@ -165,24 +182,35 @@ fn wire_window(window: &AppWindow, supervisor: Arc<Supervisor>) {
         };
         window.set_selected_index(index);
         let chinese = window.get_chinese();
-        let mut cache = LogRefreshCache::default();
-        refresh_log(&window, &action, chinese, &mut cache);
+        refresh_log(&window, &action, chinese, &mut log_cache.borrow_mut());
     });
     let action = supervisor.clone();
     window.on_open_log_file(move |index| {
-        if index >= 0 {
-            let _ = action.open_log(index as usize);
+        if index >= 0
+            && let Err(error) = action.open_log(index as usize)
+        {
+            action.log_manager("ui", &format!("failed to open log file: {error:#}"));
         }
     });
     let action = supervisor.clone();
     window.on_open_workdir(move |index| {
-        if index >= 0 {
-            let _ = action.open_workdir(index as usize);
+        if index >= 0
+            && let Err(error) = action.open_workdir(index as usize)
+        {
+            action.log_manager(
+                "ui",
+                &format!("failed to open working directory: {error:#}"),
+            );
         }
     });
     let action = supervisor.clone();
     window.on_open_config(move || {
-        let _ = action.open_config();
+        if let Err(error) = action.open_config() {
+            action.log_manager(
+                "ui",
+                &format!("failed to open configuration file: {error:#}"),
+            );
+        }
     });
     let inspect_weak = window.as_weak();
     let action = supervisor.clone();
@@ -208,47 +236,52 @@ fn wire_window(window: &AppWindow, supervisor: Arc<Supervisor>) {
         let current_generation = inspect_generation.clone();
         let result_weak = window.as_weak();
         let action = action.clone();
-        std::thread::spawn(move || {
-            let result = action.process_tree(index as usize);
-            let _ = slint::invoke_from_event_loop(move || {
-                if current_generation.load(Ordering::Relaxed) != generation {
-                    return;
-                }
-                let Some(window) = result_weak.upgrade() else {
-                    return;
-                };
-                match result {
-                    Ok((name, processes)) => {
-                        let title = if chinese {
-                            format!("{name} — 进程树")
-                        } else {
-                            format!("{name} — Process Tree")
-                        };
-                        window.set_process_tree_title(title.into());
-                        window
-                            .set_process_tree_text(format_process_tree(&processes, chinese).into());
+        let _ = std::thread::Builder::new()
+            .name("process-tree-inspect".into())
+            .spawn(move || {
+                let result = action.process_tree(index as usize);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if current_generation.load(Ordering::Relaxed) != generation {
+                        return;
                     }
-                    Err(error) => {
-                        window.set_process_tree_title(if chinese {
-                            "无法读取进程树".into()
-                        } else {
-                            "Process tree unavailable".into()
-                        });
-                        window.set_process_tree_text(format!("{error:#}").into());
+                    let Some(window) = result_weak.upgrade() else {
+                        return;
+                    };
+                    match result {
+                        Ok((name, processes)) => {
+                            let title = if chinese {
+                                format!("{name} — 进程树")
+                            } else {
+                                format!("{name} — Process Tree")
+                            };
+                            window.set_process_tree_title(title.into());
+                            window.set_process_tree_text(
+                                format_process_tree(&processes, chinese).into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_process_tree_title(if chinese {
+                                "无法读取进程树".into()
+                            } else {
+                                "Process tree unavailable".into()
+                            });
+                            window.set_process_tree_text(format!("{error:#}").into());
+                        }
                     }
-                }
-                window.set_process_tree_loading(false);
+                    window.set_process_tree_loading(false);
+                });
             });
-        });
     });
+    let hide_weak = weak.clone();
     window.on_hide_requested(move || {
-        if let Some(window) = weak.upgrade() {
+        if let Some(window) = hide_weak.upgrade() {
             let _ = window.hide();
         }
     });
-    let action = supervisor;
     window.on_exit_requested(move || {
-        action.shutdown();
+        if let Some(window) = weak.upgrade() {
+            let _ = window.hide();
+        }
         let _ = slint::quit_event_loop();
     });
 }
@@ -261,22 +294,24 @@ fn format_process_tree(processes: &[crate::platform::ProcessInfo], chinese: bool
     if processes.is_empty() {
         return tr(chinese, "The process has exited.", "进程已退出。").into();
     }
-    let total_memory: u64 = processes
+    let total_memory = processes
         .iter()
         .filter_map(|process| process.memory_bytes)
-        .sum();
+        .reduce(u64::saturating_add)
+        .map(MemoryValue::Bytes)
+        .unwrap_or(MemoryValue::Unavailable);
     let metric = if cfg!(windows) { "Private" } else { "PSS" };
     let mut output = if chinese {
         format!(
-            "进程数：{}    {metric} 合计：{}\n\nPID     PPID    {metric:<10}  进程\n",
+            "进程数：{}    {metric} 合计：{}\n\nPID     PPID    {metric:>10}    进程\n",
             processes.len(),
-            format_memory(MemoryValue::Bytes(total_memory), true)
+            format_memory(total_memory, true)
         )
     } else {
         format!(
-            "Processes: {}    Total {metric}: {}\n\nPID     PPID    {metric:<10}  PROCESS\n",
+            "Processes: {}    Total {metric}: {}\n\nPID     PPID    {metric:>10}    PROCESS\n",
             processes.len(),
-            format_memory(MemoryValue::Bytes(total_memory), false)
+            format_memory(total_memory, false)
         )
     };
     for process in processes {
@@ -324,13 +359,20 @@ fn wire_tray(tray: &KeeperTray, window: &AppWindow, supervisor: Arc<Supervisor>)
     tray.on_stop_all(move || action.stop_all());
     let action = supervisor.clone();
     tray.on_restart_all(move || action.restart_all());
-    let action = supervisor.clone();
-    tray.on_open_config(move || {
-        let _ = action.open_config();
-    });
     let action = supervisor;
+    tray.on_open_config(move || {
+        if let Err(error) = action.open_config() {
+            action.log_manager(
+                "ui",
+                &format!("failed to open configuration file: {error:#}"),
+            );
+        }
+    });
+    let exit_weak = window.as_weak();
     tray.on_exit_requested(move || {
-        action.shutdown();
+        if let Some(window) = exit_weak.upgrade() {
+            let _ = window.hide();
+        }
         let _ = slint::quit_event_loop();
     });
 }
@@ -429,19 +471,16 @@ fn refresh_log(
     cache: &mut LogRefreshCache,
 ) {
     let selected = window.get_selected_index();
-    let started_at = if selected >= 0 && selected as usize == supervisor.tool_count() {
-        Some(supervisor.manager_started_at_unix_ms())
-    } else if selected >= 0 {
-        supervisor
-            .snapshots()
-            .get(selected as usize)
-            .and_then(|snapshot| snapshot.started_at_unix_ms)
+    let selection_changed = !cache.initialized || cache.selected_index != Some(selected);
+    let started_at = if selected >= 0 {
+        supervisor.tool_started_at_unix_ms(selected as usize)
     } else {
         None
     };
-    if !cache.initialized
-        || cache.selected_index != Some(selected)
+    let uptime_minutes = started_at.map(elapsed_uptime_minutes);
+    if selection_changed
         || cache.selected_started_at != started_at
+        || cache.selected_uptime_minutes != uptime_minutes
     {
         window.set_output_timing(
             started_at
@@ -450,23 +489,42 @@ fn refresh_log(
                 .into(),
         );
         cache.selected_started_at = started_at;
+        cache.selected_uptime_minutes = uptime_minutes;
     }
-    let log_text = if selected >= 0 && (selected as usize) <= supervisor.tool_count() {
-        supervisor.log_snapshot(selected as usize)
-    } else {
-        tr(
-            chinese,
-            "Select a tool to inspect its live output.",
-            "选择一个工具以查看实时输出。",
-        )
-        .into()
-    };
-    if !cache.initialized || cache.selected_index != Some(selected) || cache.log_text != log_text {
-        window.set_log_text(log_text.clone().into());
-        cache.selected_index = Some(selected);
-        cache.log_text = log_text;
+    if selected >= 0 && (selected as usize) <= supervisor.tool_count() {
+        let last_revision = if selection_changed {
+            None
+        } else {
+            cache.log_revision
+        };
+        if let Some((revision, log_text)) =
+            supervisor.log_snapshot_if_changed(selected as usize, last_revision, chinese)
+        {
+            window.set_log_text(log_text.into());
+            cache.log_revision = Some(revision);
+        }
+    } else if selection_changed {
+        window.set_log_text(
+            tr(
+                chinese,
+                "Select a tool to inspect its live output.",
+                "选择一个工具以查看实时输出。",
+            )
+            .into(),
+        );
+        cache.log_revision = None;
     }
+    cache.selected_index = Some(selected);
     cache.initialized = true;
+}
+
+fn elapsed_uptime_minutes(started_at_unix_ms: u64) -> u64 {
+    let started_system = std::time::UNIX_EPOCH + Duration::from_millis(started_at_unix_ms);
+    std::time::SystemTime::now()
+        .duration_since(started_system)
+        .unwrap_or_default()
+        .as_secs()
+        / 60
 }
 
 fn format_tool_timing(started_at_unix_ms: u64, chinese: bool) -> String {
@@ -612,7 +670,9 @@ fn locale_is_chinese(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::locale_is_chinese;
+    use super::{elapsed_uptime_minutes, format_process_tree, locale_is_chinese};
+    use crate::platform::ProcessInfo;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn recognizes_chinese_locale_variants() {
@@ -621,5 +681,34 @@ mod tests {
         }
         assert!(!locale_is_chinese("en_US.UTF-8"));
         assert!(!locale_is_chinese("C.UTF-8"));
+    }
+
+    #[test]
+    fn format_process_tree_displays_unavailable_when_all_memory_missing() {
+        let processes = vec![ProcessInfo {
+            pid: 100,
+            parent_pid: 1,
+            depth: 0,
+            name: "worker".into(),
+            memory_bytes: None,
+        }];
+        let zh = format_process_tree(&processes, true);
+        assert!(zh.contains("合计：不可用"));
+        assert!(!zh.contains("0 B"));
+
+        let en = format_process_tree(&processes, false);
+        assert!(en.contains("N/A"));
+        assert!(!en.contains("0 B"));
+    }
+
+    #[test]
+    fn elapsed_uptime_minutes_reflects_elapsed_time() {
+        let two_minutes_ago = SystemTime::now()
+            .checked_sub(Duration::from_secs(125))
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(elapsed_uptime_minutes(two_minutes_ago) >= 2);
     }
 }

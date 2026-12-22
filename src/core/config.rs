@@ -84,6 +84,13 @@ impl Default for ToolConfig {
 }
 
 impl AppConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path).context("failed to read configuration")?;
+        let config: Self = toml::from_str(&raw).context("invalid TOML configuration")?;
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if !path.exists() {
             if let Some(parent) = path.parent() {
@@ -96,11 +103,7 @@ impl AppConfig {
                 .context("failed to create default configuration")?;
             return Ok(default);
         }
-        secure_private_file(path).context("failed to secure configuration file")?;
-        let raw = fs::read_to_string(path).context("failed to read configuration")?;
-        let config: Self = toml::from_str(&raw).context("invalid TOML configuration")?;
-        config.validate()?;
-        Ok(config)
+        Self::load(path)
     }
 
     fn validate(&self) -> Result<()> {
@@ -143,6 +146,13 @@ impl AppConfig {
             }
             if tool.command.trim().is_empty() {
                 bail!("tool '{}' command cannot be empty", tool.name);
+            }
+            if tool
+                .workdir
+                .as_deref()
+                .is_some_and(|workdir| workdir.trim().is_empty())
+            {
+                bail!("tool '{}' workdir cannot be empty", tool.name);
             }
             if tool
                 .graceful_stop_command
@@ -201,16 +211,6 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         fs::write(path, contents)?;
         Ok(())
     }
-}
-
-fn secure_private_file(_path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        fs::set_permissions(_path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 fn secure_private_directory(_path: &Path) -> Result<()> {
@@ -301,5 +301,31 @@ mod tests {
         );
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_missing_file_without_creating_it() {
+        let path = std::env::temp_dir().join(format!(
+            "winkeeper-missing-config-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(AppConfig::load(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rejects_empty_workdir() {
+        let mut config = AppConfig::default();
+        config.tools.push(ToolConfig {
+            name: "worker".into(),
+            command: "worker".into(),
+            workdir: Some("   ".into()),
+            ..ToolConfig::default()
+        });
+        assert!(config.validate().is_err());
     }
 }

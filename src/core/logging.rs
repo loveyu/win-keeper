@@ -6,6 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// UI 快照窗口限制。
@@ -14,11 +15,44 @@ use std::{
 /// TextEdit，文档高度轻易超过该上限，滚动或选中文字时渲染器会把滚动后的
 /// item 偏移 cast 成 i16 而触发 panic（2026-09-02 崩溃的根因）。因此 UI
 /// 快照只输出尾部窗口：限制行数与总字节数，并给每行设置显示上限，保证
-/// word-wrap 折行后（含 HiDPI 缩放）文档高度仍留足余量；更早的历史通过
-/// 日志文件查看（管理器已有"打开日志"入口）。
+/// word-wrap 折行后（含 200% HiDPI 与最小窗口宽度）文档高度仍留足余量；
+/// 更早的历史通过日志文件查看（管理器已有"打开日志"入口）。
 const SNAPSHOT_MAX_LINES: usize = 400;
-const SNAPSHOT_MAX_BYTES: usize = 48 * 1024;
+const SNAPSHOT_MAX_BYTES: usize = 32 * 1024;
 const SNAPSHOT_LINE_MAX_BYTES: usize = 2 * 1024;
+const ROTATE_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ExternalFileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ExternalFileFingerprint {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
 
 pub struct ToolLog {
     path: PathBuf,
@@ -34,7 +68,9 @@ struct LogInner {
     file_bytes: u64,
     lines: VecDeque<String>,
     buffered_bytes: usize,
-    external_length: Option<u64>,
+    revision: u64,
+    external_fingerprint: Option<ExternalFileFingerprint>,
+    rotate_retry_after: Option<Instant>,
     write_failure_reported: bool,
 }
 
@@ -143,7 +179,9 @@ impl ToolLog {
                 file_bytes,
                 lines: VecDeque::new(),
                 buffered_bytes: 0,
-                external_length: None,
+                revision: 0,
+                external_fingerprint: None,
+                rotate_retry_after: None,
                 write_failure_reported: false,
             }),
         })
@@ -175,6 +213,7 @@ impl ToolLog {
                 self.line_capacity,
                 self.byte_capacity,
             );
+            inner.revision = inner.revision.wrapping_add(1);
         }
         if let Some(file) = inner.file.as_mut()
             && let Err(error) = file.flush()
@@ -185,27 +224,59 @@ impl ToolLog {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn snapshot(&self) -> String {
         self.inner
             .lock()
-            .map(|inner| format_snapshot(&inner.lines))
+            .map(|inner| format_snapshot(&inner.lines, false))
             .unwrap_or_default()
     }
 
-    pub fn snapshot_external(&self) -> String {
-        let Ok(length) = fs::metadata(&self.path).map(|metadata| metadata.len()) else {
-            return String::new();
+    pub fn snapshot_if_changed(
+        &self,
+        last_revision: Option<u64>,
+        chinese: bool,
+    ) -> Option<(u64, String)> {
+        let Ok(inner) = self.inner.lock() else {
+            return Some((0, String::new()));
         };
+        if last_revision == Some(inner.revision) {
+            return None;
+        }
+        Some((inner.revision, format_snapshot(&inner.lines, chinese)))
+    }
+
+    pub fn snapshot_external_if_changed(
+        &self,
+        last_revision: Option<u64>,
+        chinese: bool,
+    ) -> Option<(u64, String)> {
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                // 外部日志在轮转瞬间可能短暂不可见；若已有缓存则保留上一帧避免界面闪白
+                let Ok(inner) = self.inner.lock() else {
+                    return Some((0, String::new()));
+                };
+                if last_revision == Some(inner.revision) {
+                    return None;
+                }
+                return Some((inner.revision, format_snapshot(&inner.lines, chinese)));
+            }
+        };
+        let fingerprint = ExternalFileFingerprint::from_metadata(&metadata);
         let Ok(mut inner) = self.inner.lock() else {
-            return String::new();
+            return Some((0, String::new()));
         };
-        if inner.external_length != Some(length) {
+        if inner.external_fingerprint != Some(fingerprint) {
             const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+            let length = fingerprint.len;
             let start = length.saturating_sub(MAX_TAIL_BYTES);
             if let Ok(mut file) = File::open(&self.path) {
                 let _ = file.seek(SeekFrom::Start(start));
-                let mut bytes = Vec::with_capacity((length - start) as usize);
-                if file.read_to_end(&mut bytes).is_ok() {
+                let mut bytes = Vec::with_capacity((length - start).min(MAX_TAIL_BYTES) as usize);
+                // 硬上限读取，防止外部进程高频写盘时 read_to_end 无界增长
+                if file.take(MAX_TAIL_BYTES).read_to_end(&mut bytes).is_ok() {
                     let text = String::from_utf8_lossy(&bytes);
                     let text = if start > 0 {
                         text.split_once('\n').map_or("", |(_, tail)| tail)
@@ -228,11 +299,15 @@ impl ToolLog {
                         };
                         inner.buffered_bytes = inner.buffered_bytes.saturating_sub(line.len());
                     }
-                    inner.external_length = Some(length);
+                    inner.external_fingerprint = Some(fingerprint);
+                    inner.revision = inner.revision.wrapping_add(1);
                 }
             }
         }
-        format_snapshot(&inner.lines)
+        if last_revision == Some(inner.revision) {
+            return None;
+        }
+        Some((inner.revision, format_snapshot(&inner.lines, chinese)))
     }
 
     pub fn path(&self) -> &Path {
@@ -250,13 +325,29 @@ impl ToolLog {
             inner.file = Some(file);
         }
         let bytes = u64::try_from(formatted.len().saturating_add(1)).unwrap_or(u64::MAX);
-        if inner.file_bytes > 0 && inner.file_bytes.saturating_add(bytes) > self.max_file_bytes {
-            self.rotate(inner)?;
+        if inner.file_bytes > 0
+            && inner.file_bytes.saturating_add(bytes) > self.max_file_bytes
+            && inner
+                .rotate_retry_after
+                .is_none_or(|retry_at| Instant::now() >= retry_at)
+            && let Err(error) = self.rotate(inner)
+        {
+            // 文件被外部编辑器临时锁定时冷却退避，避免每写一行都重复触发 remove/rename
+            inner.rotate_retry_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+            if !inner.write_failure_reported {
+                eprintln!(
+                    "WinKeeper failed to rotate {}: {error:#}",
+                    self.path.display()
+                );
+                inner.write_failure_reported = true;
+            }
         }
         let file = inner.file.as_mut().context("tool log is closed")?;
         writeln!(file, "{formatted}")?;
         inner.file_bytes = inner.file_bytes.saturating_add(bytes);
-        inner.write_failure_reported = false;
+        if inner.rotate_retry_after.is_none() {
+            inner.write_failure_reported = false;
+        }
         Ok(())
     }
 
@@ -282,7 +373,8 @@ impl ToolLog {
         inner.file_bytes = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         inner.file = Some(file);
         if result.is_ok() {
-            inner.external_length = None;
+            inner.external_fingerprint = None;
+            inner.rotate_retry_after = None;
         }
         result
     }
@@ -302,7 +394,7 @@ fn push_bounded(inner: &mut LogInner, line: String, line_capacity: usize, byte_c
 /// 按尾部窗口拼接缓冲行，供 UI 展示。行数或字节超限时丢弃最早的行，并在
 /// 开头输出省略提示；单行超过显示上限时截断并标记。约束推导见
 /// SNAPSHOT_MAX_* 常量注释。
-fn format_snapshot(lines: &VecDeque<String>) -> String {
+fn format_snapshot(lines: &VecDeque<String>, chinese: bool) -> String {
     let total = lines.len();
     let mut start = total;
     let mut kept_bytes = 0usize;
@@ -320,9 +412,15 @@ fn format_snapshot(lines: &VecDeque<String>) -> String {
     }
     let mut output = String::new();
     if start > 0 {
-        output.push_str(&format!(
-            "… {start} earlier lines omitted; open the log file for full history\n"
-        ));
+        if chinese {
+            output.push_str(&format!(
+                "… 已省略更早的 {start} 行；请打开日志文件查看完整历史\n"
+            ));
+        } else {
+            output.push_str(&format!(
+                "… {start} earlier lines omitted; open the log file for full history\n"
+            ));
+        }
     }
     for (index, line) in lines.iter().skip(start).enumerate() {
         if index > 0 {
@@ -535,6 +633,49 @@ mod tests {
             assert!(line.len() < SNAPSHOT_LINE_MAX_BYTES + 128);
         }
         assert!(!snapshot.contains("earlier lines omitted"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_if_changed_skips_unchanged_and_localizes_omission() {
+        let directory = test_directory("snapshot-rev");
+        let log = ToolLog::new(
+            &directory,
+            "rev",
+            1000,
+            4 * 1024 * 1024,
+            10 * 1024 * 1024,
+            64 * 1024,
+        )
+        .unwrap();
+        for index in 0..(SNAPSHOT_MAX_LINES + 5) {
+            log.write("stdout", &format!("entry-{index}"));
+        }
+        let (rev1, zh_text) = log.snapshot_if_changed(None, true).unwrap();
+        assert!(zh_text.contains("已省略更早的 5 行"));
+        assert!(log.snapshot_if_changed(Some(rev1), true).is_none());
+
+        log.write("stdout", "new-line");
+        let (rev2, updated) = log.snapshot_if_changed(Some(rev1), false).unwrap();
+        assert_ne!(rev1, rev2);
+        assert!(updated.contains("new-line"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_external_preserves_cache_during_transient_missing_file() {
+        let directory = test_directory("external-cache");
+        let log = ToolLog::new(&directory, "ext", 100, 64 * 1024, 1024 * 1024, 4096).unwrap();
+        fs::write(log.path(), "2026-01-01 00:00:00.000 [stdout] hello\n").unwrap();
+
+        let (rev, first) = log.snapshot_external_if_changed(None, false).unwrap();
+        assert!(first.contains("hello"));
+        assert!(log.snapshot_external_if_changed(Some(rev), false).is_none());
+
+        // 模拟轮转瞬间文件短暂不可见，缓存内容不应被清空闪白
+        fs::remove_file(log.path()).unwrap();
+        let (_, cached) = log.snapshot_external_if_changed(None, false).unwrap();
+        assert!(cached.contains("hello"));
         fs::remove_dir_all(directory).unwrap();
     }
 }
