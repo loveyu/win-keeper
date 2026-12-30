@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-windows:
     name: Build ${{ matrix.package }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -19,29 +19,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             package: windows-x86_64
             binary: win-keeper.exe
-            archive: zip
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             package: windows-aarch64
             binary: win-keeper.exe
-            archive: zip
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            package: linux-x86_64
-            binary: win-keeper
-            archive: tar
-            linux: true
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            package: linux-aarch64
-            binary: win-keeper
-            archive: tar
-            linux: true
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux dependencies
-        if: matrix.linux
-        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -56,11 +39,73 @@ jobs:
           mkdir -p dist/package
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" dist/package/
           cp README.md config.example.toml LICENSE dist/package/
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            cd dist/package && 7z a "../win-keeper-${GITHUB_REF_NAME}-${{ matrix.package }}.zip" .
-          else
-            tar -C dist/package -czf "dist/win-keeper-${GITHUB_REF_NAME}-${{ matrix.package }}.tar.gz" .
+          cd dist/package && 7z a "../win-keeper-${GITHUB_REF_NAME}-${{ matrix.package }}.zip" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}
+          path: dist/win-keeper-*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build ${{ matrix.package }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            package: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            package: linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            libfontconfig1-dev \
+            pkg-config
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-ubuntu2204
+      - run: cargo build --release --locked --target "${{ matrix.target }}"
+        shell: bash
+      - name: Verify GLIBC baseline (<= 2.35)
+        shell: bash
+        run: |
+          max_glibc=$(readelf -Ws "target/${{ matrix.target }}/release/win-keeper" \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sort -Vu | tail -n 1 || true)
+          echo "Max required GLIBC version: ${max_glibc:-none}"
+          if [ -n "$max_glibc" ] && [ "$(printf '%s\nGLIBC_2.35\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.35" ]; then
+            echo "ERROR: binary requires $max_glibc (> GLIBC_2.35)" >&2
+            exit 1
+          fi
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/package
+          cp "target/${{ matrix.target }}/release/win-keeper" dist/package/
+          cp README.md config.example.toml LICENSE dist/package/
+          tar -C dist/package -czf "dist/win-keeper-${GITHUB_REF_NAME}-${{ matrix.package }}.tar.gz" .
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.package }}
@@ -69,8 +114,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
