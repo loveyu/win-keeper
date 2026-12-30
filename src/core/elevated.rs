@@ -410,7 +410,7 @@ fn unix_ms() -> u64 {
 fn next_command_id() -> u64 {
     let candidate = unix_ms().saturating_mul(1_000);
     COMMAND_SEQUENCE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
             Some(candidate.max(previous.saturating_add(1)))
         })
         .map_or(candidate, |previous| {
